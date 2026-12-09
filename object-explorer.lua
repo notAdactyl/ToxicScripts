@@ -35,8 +35,10 @@ local Config = {
 	Overscan = 2,
 	ChunkSize = 350,
 	FrameBudget = 0.002,
+	PropertyChunkSize = 12,
 	SearchDelay = 0.25,
-	StatusRefreshDelay = 0.35,
+	StatusRefreshDelay = 1.5,
+	DescendantCountLimit = 10000,
 	ApiDumpUrl = "https://raw.githubusercontent.com/MaximumADHD/Roblox-Client-Tracker/roblox/API-Dump.json",
 	WindowWidth = 780,
 	WindowHeight = 480,
@@ -589,14 +591,19 @@ function TreeModel:StartSearch(query)
 	local runService = self.app.services.RunService
 	local rootIndex = 1
 	local rootPending = true
-	local descendants = nil
-	local descendantIndex = 1
+	local stack = {}
 	local results = {}
 	local lowerQuery = string.lower(rawQuery)
 	local classQuery = nil
 	local classPrefix = string.match(lowerQuery, "^class:(.*)$")
 	if classPrefix ~= nil then
 		classQuery = trimText(classPrefix)
+	end
+	local function pushChildren(inst)
+		local ok, children = invoke(inst, "GetChildren")
+		if ok and type(children) == "table" and #children > 0 then
+			stack[#stack + 1] = { items = children, nextIndex = 1 }
+		end
 	end
 	self.searchConnection = runService.Heartbeat:Connect(function()
 		if self.terminated or revision ~= self.searchRevision or not self.searchMode then
@@ -608,29 +615,34 @@ function TreeModel:StartSearch(query)
 		while rootIndex <= #self.roots and processed < Config.ChunkSize and os.clock() - started < Config.FrameBudget do
 			local root = self.roots[rootIndex]
 			if rootPending then
-				if not self:IsExcluded(root) and self:Matches(root, lowerQuery, classQuery) then
-					results[#results + 1] = { inst = root, depth = 0 }
+				if not self:IsExcluded(root) then
+					if self:Matches(root, lowerQuery, classQuery) then
+						results[#results + 1] = { inst = root, depth = 0 }
+					end
+					pushChildren(root)
 				end
 				rootPending = false
 				processed += 1
 			end
-			if not descendants then
-				local ok, list = invoke(root, "GetDescendants")
-				descendants = (ok and type(list) == "table") and list or {}
-				descendantIndex = 1
-			end
-			while descendantIndex <= #descendants and processed < Config.ChunkSize and os.clock() - started < Config.FrameBudget do
-				local inst = descendants[descendantIndex]
-				descendantIndex += 1
-				processed += 1
-				if not self:IsExcluded(inst) and self:Matches(inst, lowerQuery, classQuery) then
-					results[#results + 1] = { inst = inst, depth = 0 }
+			while #stack > 0 and processed < Config.ChunkSize and os.clock() - started < Config.FrameBudget do
+				local top = stack[#stack]
+				local inst = top.items[top.nextIndex]
+				if not inst then
+					stack[#stack] = nil
+				else
+					top.nextIndex += 1
+					processed += 1
+					if not self:IsExcluded(inst) then
+						if self:Matches(inst, lowerQuery, classQuery) then
+							results[#results + 1] = { inst = inst, depth = 0 }
+						end
+						pushChildren(inst)
+					end
 				end
 			end
-			if descendantIndex > #descendants then
+			if not rootPending and #stack == 0 then
 				rootIndex += 1
 				rootPending = true
-				descendants = nil
 			end
 		end
 		if rootIndex > #self.roots then
@@ -1877,6 +1889,9 @@ function Properties.new(app, parent)
 	self.connections = {}
 	self.refreshQueued = false
 	self.pendingRefresh = false
+	self.buildRevision = 0
+	self.building = false
+	self.refreshAfterBuild = false
 
 	self.container = make("Frame", {
 		Name = "PropertiesPanel",
@@ -1919,6 +1934,12 @@ end
 
 function Properties:DisconnectTarget()
 	disconnectAll(self.connections)
+end
+
+function Properties:CancelRowBuild()
+	self.buildRevision += 1
+	self.building = false
+	self.refreshAfterBuild = false
 end
 
 function Properties:IsFocusedInPanel()
@@ -1971,6 +1992,7 @@ end
 
 function Properties:ShowObject(inst)
 	self.revision += 1
+	self:CancelRowBuild()
 	self:DisconnectTarget()
 	self.target = inst
 	self.rendered = {}
@@ -2259,28 +2281,51 @@ function Properties:RenderCategoryHeader(category, layoutOrder)
 end
 
 function Properties:FullRebuild(target, presentation)
-	local revision = self.revision
+	self.buildRevision += 1
+	local buildRevision = self.buildRevision
 	self:ClearRows()
-	local layoutOrder = 1
-	local lastCategory = nil
-	for _, item in ipairs(presentation) do
-		if revision ~= self.revision or self.target ~= target then
+	self.building = true
+	task.spawn(function()
+		local layoutOrder = 1
+		local lastCategory = nil
+		local index = 1
+		local processed = 0
+		local started = os.clock()
+		while index <= #presentation do
+			if buildRevision ~= self.buildRevision or self.target ~= target or self.app.terminated then
+				return
+			end
+			local item = presentation[index]
+			if item.category ~= lastCategory then
+				self:RenderCategoryHeader(item.category, layoutOrder)
+				layoutOrder += 1
+				lastCategory = item.category
+			end
+			local row, value, available = self:RenderDescriptor(target, item.descriptor, layoutOrder)
+			layoutOrder += 1
+			self.rendered[item.key] = {
+				descriptor = item.descriptor,
+				row = row,
+				value = value,
+				available = available,
+			}
+			index += 1
+			processed += 1
+			if processed >= Config.PropertyChunkSize or os.clock() - started >= Config.FrameBudget then
+				task.wait()
+				started = os.clock()
+				processed = 0
+			end
+		end
+		if buildRevision ~= self.buildRevision or self.target ~= target or self.app.terminated then
 			return
 		end
-		if item.category ~= lastCategory then
-			self:RenderCategoryHeader(item.category, layoutOrder)
-			layoutOrder += 1
-			lastCategory = item.category
+		self.building = false
+		if self.refreshAfterBuild then
+			self.refreshAfterBuild = false
+			self:QueueRefresh()
 		end
-		local row, value, available = self:RenderDescriptor(target, item.descriptor, layoutOrder)
-		layoutOrder += 1
-		self.rendered[item.key] = {
-			descriptor = item.descriptor,
-			row = row,
-			value = value,
-			available = available,
-		}
-	end
+	end)
 end
 
 function Properties:Refresh()
@@ -2293,6 +2338,10 @@ function Properties:Refresh()
 		return
 	end
 	self.objectLabel.Text = self:ObjectHeaderText(target)
+	if self.building then
+		self.refreshAfterBuild = true
+		return
+	end
 	local presentation, signature = self:BuildPresentation(target)
 	if signature ~= self.presentationSignature then
 		self.presentationSignature = signature
@@ -2364,6 +2413,7 @@ end
 
 function Properties:Destroy()
 	self.revision += 1
+	self:CancelRowBuild()
 	self:DisconnectTarget()
 end
 
@@ -3304,27 +3354,59 @@ function App:DisconnectSelectionWatchers()
 	disconnectAll(self.selectionConnections)
 end
 
-function App:ComputeDescendantCount(inst)
-	local ok, descendants = invoke(inst, "GetDescendants")
-	if not ok or type(descendants) ~= "table" then
-		return false, nil
-	end
-	local count = #descendants
-	if self.guiUnderPlayers == true and self.gui then
-		local okInside, inside = pcall(function()
-			return self.gui:IsDescendantOf(inst)
-		end)
-		if not okInside then
-			return false, nil
+function App:ComputeDescendantCount(inst, revision)
+	local count = 0
+	local stack = {}
+	local function pushChildren(node)
+		local ok, children = invoke(node, "GetChildren")
+		if ok and type(children) == "table" and #children > 0 then
+			stack[#stack + 1] = { items = children, nextIndex = 1 }
 		end
-		if inside == true then
-			local okOwn, ownDescendants = invoke(self.gui, "GetDescendants")
-			if okOwn and type(ownDescendants) == "table" then
-				count -= (#ownDescendants + 1)
+	end
+	pushChildren(inst)
+	local started = os.clock()
+	local processed = 0
+	while #stack > 0 do
+		if self.terminated or (revision and revision ~= self.countRevision) then
+			return false, nil, false
+		end
+		local top = stack[#stack]
+		local child = top.items[top.nextIndex]
+		if not child then
+			stack[#stack] = nil
+		else
+			top.nextIndex += 1
+			processed += 1
+			local excluded = self.treeModel and self.treeModel:IsExcluded(child)
+			if not excluded then
+				count += 1
+				if count >= Config.DescendantCountLimit then
+					return true, count, true
+				end
+				pushChildren(child)
 			end
 		end
+		if processed >= Config.ChunkSize or os.clock() - started >= Config.FrameBudget then
+			task.wait()
+			started = os.clock()
+			processed = 0
+		end
 	end
-	return true, math.max(0, count)
+	return true, count, false
+end
+
+function App:QueueDescendantCount(inst, revision)
+	task.spawn(function()
+		local okCount, count, truncated = self:ComputeDescendantCount(inst, revision)
+		if not self.terminated and revision == self.countRevision and self.selected == inst then
+			if okCount then
+				self.selectedCount = truncated and (tostring(count) .. "+") or count
+			else
+				self.selectedCount = false
+			end
+			self:UpdateSelectionStatus()
+		end
+	end)
 end
 
 function App:Select(inst)
@@ -3351,13 +3433,7 @@ function App:Select(inst)
 	end
 	self:UpdateSelectionStatus()
 	local revision = self.countRevision
-	task.spawn(function()
-		local okCount, count = self:ComputeDescendantCount(inst)
-		if not self.terminated and revision == self.countRevision and self.selected == inst then
-			self.selectedCount = okCount and count or false
-			self:UpdateSelectionStatus()
-		end
-	end)
+	self:QueueDescendantCount(inst, revision)
 	local function queueCount()
 		self:ScheduleSelectionCountRefresh()
 	end
@@ -3431,13 +3507,7 @@ function App:ScheduleSelectionCountRefresh()
 			return
 		end
 		local revision = self.countRevision
-		task.spawn(function()
-			local okCount, count = self:ComputeDescendantCount(inst)
-			if not self.terminated and revision == self.countRevision and self.selected == inst then
-				self.selectedCount = okCount and count or false
-				self:UpdateSelectionStatus()
-			end
-		end)
+		self:QueueDescendantCount(inst, revision)
 	end)
 end
 
